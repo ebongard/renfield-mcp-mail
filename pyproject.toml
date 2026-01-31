@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "renfield-mcp-mail"
+version = "1.0.0"
+description = "MCP server for email (IMAP/SMTP) with multi-account support and compact responses."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.26.0",
+    "pyyaml>=6.0",
+    "aiosmtplib>=3.0",
+]
+
+[project.optional-dependencies]
+oauth = [
+    "google-auth>=2.0",
+    "google-auth-oauthlib>=1.0",
+    "msal>=1.28.0",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
+[project.scripts]
+renfield-mcp-mail = "renfield_mcp_mail.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["renfield_mcp_mail*"]
+
+[tool.setuptools.package-dir]
+"" = "src"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
