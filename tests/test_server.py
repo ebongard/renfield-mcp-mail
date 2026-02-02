@@ -378,6 +378,84 @@ class TestSendEmail:
         result = await mail.send_email(account="bad", to="x@x.com", subject="S", body="B")
         assert "error" in result
 
+    async def test_single_attachment(self, loaded_account):
+        import base64
+        pdf_data = b"%PDF-1.4 fake"
+        attachment = {
+            "filename": "invoice.pdf",
+            "mime_type": "application/pdf",
+            "content_base64": base64.b64encode(pdf_data).decode(),
+        }
+        with patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send:
+            result = await mail.send_email(
+                account="test",
+                to="recipient@example.com",
+                subject="Invoice",
+                body="Attached.",
+                attachments=[attachment],
+            )
+        assert result["success"] is True
+        # Verify the MIME message contains the attachment
+        sent_msg = mock_send.call_args[0][0]
+        payloads = sent_msg.get_payload()
+        assert len(payloads) == 2  # text + 1 attachment
+        att_part = payloads[1]
+        assert att_part.get_filename() == "invoice.pdf"
+        assert att_part.get_content_type() == "application/pdf"
+
+    async def test_multiple_attachments(self, loaded_account):
+        import base64
+        attachments = [
+            {"filename": f"doc{i}.pdf", "mime_type": "application/pdf",
+             "content_base64": base64.b64encode(b"data").decode()}
+            for i in range(3)
+        ]
+        with patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send:
+            result = await mail.send_email(
+                account="test",
+                to="recipient@example.com",
+                subject="Docs",
+                body="See attached.",
+                attachments=attachments,
+            )
+        assert result["success"] is True
+        sent_msg = mock_send.call_args[0][0]
+        payloads = sent_msg.get_payload()
+        assert len(payloads) == 4  # text + 3 attachments
+
+    async def test_no_attachments_backward_compatible(self, loaded_account):
+        with patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send:
+            result = await mail.send_email(
+                account="test",
+                to="recipient@example.com",
+                subject="Test",
+                body="No attachments.",
+            )
+        assert result["success"] is True
+        sent_msg = mock_send.call_args[0][0]
+        payloads = sent_msg.get_payload()
+        assert len(payloads) == 1  # text only
+
+    async def test_invalid_attachment_skipped(self, loaded_account):
+        attachments = [
+            {"filename": "good.pdf", "mime_type": "application/pdf",
+             "content_base64": "AAAA"},
+            {"filename": "", "content_base64": ""},  # missing fields
+            {"mime_type": "text/plain"},  # no filename or content
+        ]
+        with patch("aiosmtplib.send", new_callable=AsyncMock) as mock_send:
+            result = await mail.send_email(
+                account="test",
+                to="recipient@example.com",
+                subject="Test",
+                body="Partial attachments.",
+                attachments=attachments,
+            )
+        assert result["success"] is True
+        sent_msg = mock_send.call_args[0][0]
+        payloads = sent_msg.get_payload()
+        assert len(payloads) == 2  # text + 1 valid attachment
+
 
 # ---------------------------------------------------------------------------
 # TestListFolders

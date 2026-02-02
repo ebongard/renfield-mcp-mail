@@ -20,6 +20,9 @@ import re
 import sys
 from dataclasses import dataclass
 from datetime import datetime
+import base64
+from email import encoders
+from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Any, Dict, List, Optional, Tuple
@@ -630,8 +633,9 @@ async def send_email(
     body: str,
     cc: str = "",
     bcc: str = "",
+    attachments: list[dict] | None = None,
 ) -> dict:
-    """Send an email via SMTP.
+    """Send an email via SMTP, optionally with file attachments.
 
     Args:
         account: Account name from config
@@ -640,6 +644,9 @@ async def send_email(
         body: Email body (plain text)
         cc: CC recipients, comma-separated (optional)
         bcc: BCC recipients, comma-separated (optional)
+        attachments: List of attachment dicts, each with keys:
+            filename (str), mime_type (str), content_base64 (str).
+            Use output from paperless download_document or similar tools.
     """
     err = _validate_account(account)
     if err:
@@ -658,6 +665,21 @@ async def send_email(
     if cc:
         msg["Cc"] = cc
     msg.attach(MIMEText(body, "plain", "utf-8"))
+
+    # Attach files (base64-encoded content from other MCP tools)
+    for att in attachments or []:
+        fname = att.get("filename")
+        content_b64 = att.get("content_base64")
+        if not fname or not content_b64:
+            logger.warning("Skipping attachment with missing filename or content_base64")
+            continue
+        mime = att.get("mime_type", "application/octet-stream")
+        maintype, _, subtype = mime.partition("/")
+        part = MIMEBase(maintype, subtype or "octet-stream")
+        part.set_payload(base64.b64decode(content_b64))
+        encoders.encode_base64(part)
+        part.add_header("Content-Disposition", "attachment", filename=fname)
+        msg.attach(part)
 
     recipients = [addr.strip() for addr in to.split(",") if addr.strip()]
     if cc:
