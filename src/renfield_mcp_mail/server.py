@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-renfield-mcp-mail — MCP server for email (IMAP read + SMTP send).
+renfield-mcp-mail — MCP server for email (IMAP read + SMTP send, Exchange read-only).
 
 Multi-account support via YAML config. Compact search results (~200 bytes/email).
 TLS/SSL mandatory — no plaintext connections.
@@ -29,6 +29,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 from mcp.server.fastmcp import FastMCP
+
+from .ews import EwsMailbox
 
 # MCP stdio servers must NEVER write to stdout — log to stderr only.
 logging.basicConfig(
@@ -72,10 +74,12 @@ class AuthConfig:
 class MailAccount:
     name: str
     email_address: str
-    provider: str  # "generic", "gmail", "outlook"
-    imap: IMAPConfig
-    smtp: SMTPConfig
+    provider: str  # "generic", "gmail", "outlook", "ews"
+    imap: Optional[IMAPConfig]
+    smtp: Optional[SMTPConfig]
     auth: AuthConfig
+    ews_url: Optional[str] = None
+    read_only: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -84,6 +88,7 @@ class MailAccount:
 
 _accounts: Dict[str, MailAccount] = {}
 _imap_connections: Dict[str, imaplib.IMAP4] = {}
+_ews_mailboxes: Dict[str, EwsMailbox] = {}
 
 CONFIG_PATH = os.environ.get("MAIL_ACCOUNTS_CONFIG", "/config/mail_accounts.yaml")
 
@@ -117,27 +122,42 @@ def _load_config() -> Dict[str, MailAccount]:
             raise ValueError(f"Duplicate account name: '{name}'")
         seen_names.add(name)
 
-        # IMAP config
-        imap_raw = entry.get("imap", {})
-        imap_sec = imap_raw.get("security", "ssl")
-        if imap_sec not in ("ssl", "starttls"):
-            raise ValueError(f"Account '{name}': imap.security must be 'ssl' or 'starttls', got '{imap_sec}'")
-        imap_cfg = IMAPConfig(
-            host=imap_raw["host"],
-            port=imap_raw.get("port", 993),
-            security=imap_sec,
-        )
+        provider = entry.get("provider", "generic")
+        read_only = entry.get("read_only", provider == "ews")
+        if not isinstance(read_only, bool):
+            raise ValueError(f"Account '{name}': read_only must be true or false")
+        imap_cfg = smtp_cfg = ews_url = None
 
-        # SMTP config
-        smtp_raw = entry.get("smtp", {})
-        smtp_sec = smtp_raw.get("security", "ssl")
-        if smtp_sec not in ("ssl", "starttls"):
-            raise ValueError(f"Account '{name}': smtp.security must be 'ssl' or 'starttls', got '{smtp_sec}'")
-        smtp_cfg = SMTPConfig(
-            host=smtp_raw["host"],
-            port=smtp_raw.get("port", 465),
-            security=smtp_sec,
-        )
+        if provider == "ews":
+            if not read_only:
+                raise ValueError(f"Account '{name}': provider 'ews' is read-only")
+            ews_url = entry.get("ews", {}).get("url", "")
+            if not ews_url.startswith("https://"):
+                raise ValueError(f"Account '{name}': ews.url must start with https://")
+            if entry.get("auth", {}).get("method", "password") != "password":
+                raise ValueError(f"Account '{name}': provider 'ews' supports password auth only")
+        else:
+            # IMAP config
+            imap_raw = entry.get("imap", {})
+            imap_sec = imap_raw.get("security", "ssl")
+            if imap_sec not in ("ssl", "starttls"):
+                raise ValueError(f"Account '{name}': imap.security must be 'ssl' or 'starttls', got '{imap_sec}'")
+            imap_cfg = IMAPConfig(
+                host=imap_raw["host"],
+                port=imap_raw.get("port", 993),
+                security=imap_sec,
+            )
+
+            # SMTP config
+            smtp_raw = entry.get("smtp", {})
+            smtp_sec = smtp_raw.get("security", "ssl")
+            if smtp_sec not in ("ssl", "starttls"):
+                raise ValueError(f"Account '{name}': smtp.security must be 'ssl' or 'starttls', got '{smtp_sec}'")
+            smtp_cfg = SMTPConfig(
+                host=smtp_raw["host"],
+                port=smtp_raw.get("port", 465),
+                security=smtp_sec,
+            )
 
         # Auth config
         auth_raw = entry.get("auth", {})
@@ -159,10 +179,12 @@ def _load_config() -> Dict[str, MailAccount]:
         accounts[name] = MailAccount(
             name=name,
             email_address=entry.get("email", ""),
-            provider=entry.get("provider", "generic"),
+            provider=provider,
             imap=imap_cfg,
             smtp=smtp_cfg,
             auth=auth_cfg,
+            ews_url=ews_url,
+            read_only=read_only,
         )
 
     return accounts
@@ -513,6 +535,38 @@ def _validate_account(account: str) -> Optional[dict]:
     return None
 
 
+def _validate_imap_args(account: str, *texts: str, message_id: Optional[str] = None) -> Optional[dict]:
+    """Refuse arguments that could end the IMAP command and start another one.
+
+    imaplib sends arguments verbatim, so a line break in one of them would let a
+    caller issue any command, also on a read-only account.
+    """
+    if _accounts[account].provider == "ews":
+        return None
+    if message_id is not None and not re.fullmatch(r"[0-9]+", message_id):
+        return {"error": "Invalid message id: use an id from search_emails"}
+    if any(re.search(r"[\x00-\x1f\x7f]", text) for text in texts):
+        return {"error": "Control characters are not allowed in folder or query"}
+    return None
+
+
+def _validate_writable(account: str) -> Optional[dict]:
+    """Like _validate_account, but also refuses accounts configured read-only."""
+    err = _validate_account(account)
+    if err is None and _accounts[account].read_only:
+        err = {"error": f"Account '{account}' is read-only"}
+    return err
+
+
+def _get_ews_mailbox(account_name: str) -> EwsMailbox:
+    if account_name not in _ews_mailboxes:
+        acct = _accounts[account_name]
+        _ews_mailboxes[account_name] = EwsMailbox(
+            acct.email_address, acct.auth.username or acct.email_address, _resolve_password(acct), acct.ews_url,
+        )
+    return _ews_mailboxes[account_name]
+
+
 @mcp.tool()
 async def list_accounts() -> dict:
     """List all configured email accounts.
@@ -523,7 +577,7 @@ async def list_accounts() -> dict:
         return {"error": "No mail accounts configured"}
     return {
         "accounts": [
-            {"name": a.name, "email": a.email_address, "provider": a.provider}
+            {"name": a.name, "email": a.email_address, "provider": a.provider, "read_only": a.read_only}
             for a in _accounts.values()
         ]
     }
@@ -544,10 +598,10 @@ async def search_emails(
     Args:
         account: Account name from config (e.g. "personal", "work")
         query: Search query (default: "unseen" for unread emails)
-        folder: IMAP folder (default: "INBOX")
+        folder: Folder name (default: "INBOX"). Exchange accounts also accept "*" for all folders.
         limit: Max results (default: 20, max: 50)
     """
-    err = _validate_account(account)
+    err = _validate_account(account) or _validate_imap_args(account, query, folder)
     if err:
         return err
     limit = max(1, min(limit, 50))
@@ -556,7 +610,13 @@ async def search_emails(
 
 
 def _search_emails_sync(account: str, query: str, folder: str, limit: int) -> dict:
-    """Synchronous IMAP search."""
+    """Synchronous search (IMAP or Exchange)."""
+    if _accounts[account].provider == "ews":
+        try:
+            results = _get_ews_mailbox(account).search(query, folder, limit)
+            return {"account": account, "folder": folder, "query": query, "count": len(results), "results": results}
+        except Exception as e:
+            return {"error": f"Search failed: {e}"}
     try:
         conn = _get_imap_connection(account)
         conn.select(folder, readonly=True)
@@ -608,7 +668,7 @@ async def read_email(account: str, message_id: str) -> dict:
         account: Account name from config
         message_id: Email message ID (from search results)
     """
-    err = _validate_account(account)
+    err = _validate_account(account) or _validate_imap_args(account, message_id=message_id)
     if err:
         return err
     loop = asyncio.get_event_loop()
@@ -618,6 +678,8 @@ async def read_email(account: str, message_id: str) -> dict:
 def _read_email_sync(account: str, message_id: str) -> dict:
     """Synchronous full email fetch."""
     try:
+        if _accounts[account].provider == "ews":
+            return _get_ews_mailbox(account).read(message_id)
         conn = _get_imap_connection(account)
         conn.select("INBOX", readonly=True)
         return _fetch_full_email(conn, message_id)
@@ -648,7 +710,7 @@ async def send_email(
             filename (str), mime_type (str), content_base64 (str).
             Use output from paperless download_document or similar tools.
     """
-    err = _validate_account(account)
+    err = _validate_writable(account)
     if err:
         return err
 
@@ -723,8 +785,10 @@ async def list_folders(account: str) -> dict:
 
 
 def _list_folders_sync(account: str) -> dict:
-    """Synchronous IMAP LIST."""
+    """Synchronous folder list (IMAP or Exchange)."""
     try:
+        if _accounts[account].provider == "ews":
+            return {"account": account, "folders": _get_ews_mailbox(account).list_folders()}
         conn = _get_imap_connection(account)
         typ, data = conn.list()
         if typ != "OK":
@@ -752,7 +816,7 @@ async def move_email(account: str, message_id: str, target_folder: str) -> dict:
         message_id: Email message ID
         target_folder: Target IMAP folder name
     """
-    err = _validate_account(account)
+    err = _validate_writable(account) or _validate_imap_args(account, target_folder, message_id=message_id)
     if err:
         return err
     loop = asyncio.get_event_loop()
@@ -782,7 +846,7 @@ async def delete_email(account: str, message_id: str) -> dict:
         account: Account name from config
         message_id: Email message ID
     """
-    err = _validate_account(account)
+    err = _validate_writable(account) or _validate_imap_args(account, message_id=message_id)
     if err:
         return err
     loop = asyncio.get_event_loop()
@@ -821,7 +885,7 @@ async def mark_email(account: str, message_id: str, flag: str) -> dict:
         message_id: Email message ID
         flag: One of: read, unread, flagged, unflagged
     """
-    err = _validate_account(account)
+    err = _validate_writable(account) or _validate_imap_args(account, message_id=message_id)
     if err:
         return err
 

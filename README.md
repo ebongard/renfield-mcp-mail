@@ -1,11 +1,13 @@
 # renfield-mcp-mail
 
-MCP server for email (IMAP/SMTP) with multi-account support and compact LLM-optimized responses.
+MCP server for email (IMAP/SMTP, Exchange read-only) with multi-account support and compact LLM-optimized responses.
 
 ## Features
 
 - **Multi-account** — Configure multiple mail accounts via YAML
 - **IMAP + SMTP** — Full read/write email access
+- **Exchange (EWS), read-only** — Search and read mailboxes that offer no IMAP
+- **Read-only accounts** — `read_only: true` refuses send, move, delete and mark
 - **Encrypted only** — SSL or STARTTLS mandatory, no plaintext connections
 - **OAuth2 support** — Optional Google and Microsoft OAuth2 authentication
 - **Compact responses** — ~200 bytes per email in search results, optimized for LLM context windows
@@ -34,7 +36,8 @@ Set `MAIL_ACCOUNTS_CONFIG` to point to your YAML config file (default: `/config/
 accounts:
   - name: personal
     email: user@example.com
-    provider: generic          # generic | gmail | outlook
+    provider: generic          # generic | gmail | outlook | ews
+    read_only: false           # true: refuse send, move, delete and mark
     imap:
       host: imap.example.com
       port: 993
@@ -64,11 +67,22 @@ accounts:
       client_id_env: MAIL_WORK_CLIENT_ID
       client_secret_env: MAIL_WORK_CLIENT_SECRET
       token_file: /data/mail_tokens/work_token.json
+
+  - name: exchange
+    email: user@company.example
+    provider: ews              # always read-only; no imap/smtp section
+    ews:
+      url: https://exchange.example.com/EWS/Exchange.asmx
+    auth:
+      method: password         # NTLM
+      username: user@company.example
+      password_env: MAIL_EXCHANGE_PASSWORD
 ```
 
 **Security notes:**
 - Passwords are **never** stored in YAML — use `password_env` to reference environment variables
-- Only `ssl` and `starttls` are accepted for `security` — the parser rejects anything else
+- Read-only is enforced by this server, not by the mail server: the password itself still allows writing
+- `ews.url` must be `https://`; only `ssl` and `starttls` are accepted for `security` — the parser rejects anything else
 
 ## MCP Tools
 
@@ -78,7 +92,7 @@ accounts:
 | `search_emails` | Search emails by query (from:, subject:, unseen, flagged, since:, before:, free text) |
 | `read_email` | Read full email content with body and attachment metadata |
 | `send_email` | Send email via SMTP |
-| `list_folders` | List IMAP folders for an account |
+| `list_folders` | List mail folders for an account |
 | `move_email` | Move email to a target folder |
 | `delete_email` | Delete email (moves to Trash, falls back to expunge) |
 | `mark_email` | Mark email as read/unread/flagged/unflagged |
@@ -92,6 +106,8 @@ accounts:
 - `since:YYYY-MM-DD` — Emails since date
 - `before:YYYY-MM-DD` — Emails before date
 - Free text — Full-text body search
+
+Exchange accounts search the full text and attachments for free text, and accept `*` as folder for all folders.
 
 Combine multiple terms: `from:amazon subject:order since:2025-01-01`
 
