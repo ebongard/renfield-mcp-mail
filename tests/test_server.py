@@ -589,3 +589,28 @@ class TestResponseSize:
         response = {"account": "test", "folder": "INBOX", "query": "all", "count": 20, "results": results}
         size = len(json.dumps(response).encode("utf-8"))
         assert size < 5120, f"Response is {size} bytes, exceeds 5KB"
+
+
+# ---------------------------------------------------------------------------
+# IMAP command injection
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("read_only", [True, False])
+@pytest.mark.parametrize("call", [
+    lambda: mail.read_email("test", "1 (FLAGS)\r\nA1 DELETE Archive"),
+    lambda: mail.read_email("test", "1\n"),
+    lambda: mail.read_email("test", "1:*"),
+    lambda: mail.search_emails("test", "unseen", "INBOX\r\nA1 DELETE Archive"),
+    lambda: mail.search_emails("test", 'subject:"a\r\nA1 DELETE Archive"'),
+    lambda: mail.move_email("test", "1", "x\r\nA1 EXPUNGE"),
+    lambda: mail.move_email("test", "1:*", "Archive"),
+    lambda: mail.delete_email("test", "1:*"),
+    lambda: mail.mark_email("test", "1\r\nA1 EXPUNGE", "read"),
+])
+async def test_arguments_cannot_inject_imap_commands(loaded_account, monkeypatch, call, read_only):
+    loaded_account.read_only = read_only
+    connect = MagicMock()
+    monkeypatch.setattr(mail, "_get_imap_connection", connect)
+    monkeypatch.setattr(mail, "_imap_reconnect", connect)
+    assert "error" in await call()
+    connect.assert_not_called()

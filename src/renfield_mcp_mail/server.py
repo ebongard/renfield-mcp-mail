@@ -535,6 +535,21 @@ def _validate_account(account: str) -> Optional[dict]:
     return None
 
 
+def _validate_imap_args(account: str, *texts: str, message_id: Optional[str] = None) -> Optional[dict]:
+    """Refuse arguments that could end the IMAP command and start another one.
+
+    imaplib sends arguments verbatim, so a line break in one of them would let a
+    caller issue any command, also on a read-only account.
+    """
+    if _accounts[account].provider == "ews":
+        return None
+    if message_id is not None and not re.fullmatch(r"[0-9]+", message_id):
+        return {"error": "Invalid message id: use an id from search_emails"}
+    if any(re.search(r"[\x00-\x1f\x7f]", text) for text in texts):
+        return {"error": "Control characters are not allowed in folder or query"}
+    return None
+
+
 def _validate_writable(account: str) -> Optional[dict]:
     """Like _validate_account, but also refuses accounts configured read-only."""
     err = _validate_account(account)
@@ -586,7 +601,7 @@ async def search_emails(
         folder: Folder name (default: "INBOX"). Exchange accounts also accept "*" for all folders.
         limit: Max results (default: 20, max: 50)
     """
-    err = _validate_account(account)
+    err = _validate_account(account) or _validate_imap_args(account, query, folder)
     if err:
         return err
     limit = max(1, min(limit, 50))
@@ -653,7 +668,7 @@ async def read_email(account: str, message_id: str) -> dict:
         account: Account name from config
         message_id: Email message ID (from search results)
     """
-    err = _validate_account(account)
+    err = _validate_account(account) or _validate_imap_args(account, message_id=message_id)
     if err:
         return err
     loop = asyncio.get_event_loop()
@@ -801,7 +816,7 @@ async def move_email(account: str, message_id: str, target_folder: str) -> dict:
         message_id: Email message ID
         target_folder: Target IMAP folder name
     """
-    err = _validate_writable(account)
+    err = _validate_writable(account) or _validate_imap_args(account, target_folder, message_id=message_id)
     if err:
         return err
     loop = asyncio.get_event_loop()
@@ -831,7 +846,7 @@ async def delete_email(account: str, message_id: str) -> dict:
         account: Account name from config
         message_id: Email message ID
     """
-    err = _validate_writable(account)
+    err = _validate_writable(account) or _validate_imap_args(account, message_id=message_id)
     if err:
         return err
     loop = asyncio.get_event_loop()
@@ -870,7 +885,7 @@ async def mark_email(account: str, message_id: str, flag: str) -> dict:
         message_id: Email message ID
         flag: One of: read, unread, flagged, unflagged
     """
-    err = _validate_writable(account)
+    err = _validate_writable(account) or _validate_imap_args(account, message_id=message_id)
     if err:
         return err
 
